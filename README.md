@@ -121,16 +121,21 @@ Install the **GFX Library for Arduino** (moononournation) and **Adafruit ADS1X15
 ### Startup animation
 ![Startup animation](firmware/boot_animation.gif)
 
-At power-on, the Dark Water Diving logo fades in and holds for about 3 s, then cross-fades into the animation: bubbles rise and two oxygen atoms drift together and bond. The pair bursts into the gauge ring, and the initials are then traced in light, followed by the title and a dedication line. The whole intro lasts about 8 s; tap the screen to skip it. To personalise it, edit the defines above `drawBootFrame()` in the sketch:
-- `BOOT_INITIALS` takes 1–5 letters or digits (default `"FSS"`).
+At power-on, the Dark Water Diving logo fades in and holds for about 3 s, then cross-fades into the animation. The firmware comes in two editions with different animations (see [Opening in VS Code](#opening-in-vs-code) for how to build each):
+- **FSS** (the default): bubbles rise and two oxygen atoms drift together and bond. The pair bursts into the gauge ring, and the initials **FSS** are then traced in light, followed by the title and a dedication line. About 8 s.
+- **Kyle Goodwin** (`EDITION_KYLE`): shafts of sunlight sway down through the water while bubbles rise and settle into the name **KYLE GOODWIN**. A glint of light sweeps across it, the bubbles fuse into solid glowing letters, and the name settles at the top as the gauge ring sweeps round and the title types itself out. About 11 s.
+
+Tap the screen to skip either. To personalise them, edit the defines above `drawBootFrame()` in the sketch (each edition has its own `BOOT_INITIALS` and `BOOT_NAME`):
+- `BOOT_INITIALS` takes 1–5 letters or digits. Set it to `""` with a `BOOT_NAME` and the name takes the initials' place.
 - `BOOT_TITLE` is the title line.
-- `BOOT_LINE` is the small line under the title (`""` hides it).
+- `BOOT_NAME` is the name the bubbles form: letters and digits, one or two words (the second word goes on its own line). `""` gives the oxygen-atom animation. With both initials and a name, the name glides down under the title as the dedication line.
+- `BOOT_LINE` is the small line under the title (`""` hides it; the name takes its place if both initials and a name are set).
 - `BOOT_MS` sets the length of the animation.
 - `LOGO_MS`, `LOGO_IN_MS` and `LOGO_XFADE_MS` set how long the logo shows, its fade-in, and the cross-fade.
 
 To change the logo, replace `firmware/assets/boot_logo.png` (any size, ideally square; transparent areas become black) and run `python3 firmware/tools/png2rgb565.py firmware/assets/boot_logo.png`. This regenerates `firmware/O2_Analyzer/boot_logo.h` for the sketch and `simulator/boot_logo.png` for the simulator. Pass `--diameter` to change its size on the 240 px display (default 232, which keeps the edge clear of the bezel).
 
-The simulator plays the same animation, so you can preview a change there first; change the constants at the top of its boot-animation block to match.
+The simulator plays the same animation, so you can preview a change there first; its **Edition** control switches between the two (or add `?edition=kyle` to its URL). Change the constants at the top of its boot-animation block to match the sketch.
 
 The display shows:
 - the O2 % in large seven-segment digits
@@ -141,20 +146,23 @@ The display shows:
 - warnings for a weak or missing sensor
 
 The controls are:
-- **Tap** to go to the next page: main → detail (raw mV, calibration values, battery voltage, linearity) → calibrate → main. The dots at the bottom show which page you're on.
-- **Hold** for 1.5 s on the calibrate page to take a calibration sample. Holding on the main page doesn't calibrate, so a stray press while the sensor is on a cylinder can't set a wrong calibration.
+- **Swipe left or right** to move between pages: main ↔ details (if turned on) ↔ **MENU**. Swipe left goes forward, swipe right goes back, and the dots at the bottom show where you are. On the menu, tap a button:
+  - **CALIBRATE** opens the calibration menu: **1-POINT** (air only) or **2-POINT** (air, then 100 % O2).
+  - **DETAILS** turns the details page on or off. When on, a details page sits between the main screen and the menu: raw mV, the air (and O2) calibration points, the linearity after a 2-point calibration, and the battery voltage. The setting is remembered across power cycles.
+  - **BACK** returns to the main screen. An untouched menu also returns there after 30 s. On the calibration menu, swipe right to go back to the menu.
+- Calibration takes a swipe and two deliberate taps on labelled buttons, so a stray touch while the sensor is on a cylinder can't set a wrong calibration.
 - On the serial console, `c` does a 1-point air calibration, `o` adds the 100 % O2 point, and `r` resets calibration.
 
 ### Calibration
-The calibrate page walks through it:
-1. **Air (1-point).** With the sensor in fresh air, hold the screen. The analyzer samples until the reading has stayed stable for 5 s, then saves it and shows **AIR SAVED**. That's a complete 1-point calibration; tap to finish.
-2. **O2 (optional, 2-point).** Flow 100 % O2 over the sensor and hold again. It samples the same way and shows **2-POINT SAVED** with the sensor's linearity. Readings then follow the straight line through both points.
+Swipe to the **MENU**, tap **CALIBRATE** and pick one:
+1. **1-POINT.** With the sensor in fresh air, tap **1-POINT**. The analyzer samples until the reading has stayed stable for 5 s, then saves it and shows **AIR SAVED**. Tap to finish.
+2. **2-POINT.** Tap **2-POINT**. It takes the air sample the same way, then asks for O2. Flow 100 % O2 over the sensor and tap **START O2**. It samples the same way and shows **2-POINT SAVED** with the sensor's linearity. Readings then follow the straight line through both points. Tap **FINISH** instead of START O2 to keep just the air calibration.
 
 Tap while it's sampling to cancel; nothing changes. If the reading doesn't settle within 60 s, it gives up and keeps the previous calibration.
 
 A new air calibration clears any O2 point, so an old O2 point is never paired with a fresh air point. Do the O2 step straight after the air step.
 
-**Linearity.** A galvanic cell's output is proportional to O2, so it should give 0 mV in no O2, and its O2 reading should be 100 / 20.9 = 4.78 × its air reading. After a 2-point calibration the detail and calibrate pages show:
+**Linearity.** A galvanic cell's output is proportional to O2, so it should give 0 mV in no O2, and its O2 reading should be 100 / 20.9 = 4.78 × its air reading. After a 2-point calibration, the result screen and the details page show:
 - **LIN**: the measured O2/air ratio as a percentage of that ideal. 100 % is perfectly linear. Below 100 % means the cell reads low at high O2 (current limiting), the usual way these cells age.
   - Green: within ±2 % (**SENSOR LINEAR**).
   - Orange: within ±5 % (**MARGINAL: RECHECK**).
@@ -179,7 +187,7 @@ Gas enters through a Ø1.6 mm restrictor in the nose, passes through a small cha
 - **DIN valve:** the cone seats in the mouth of the DIN socket.
 
 **Steps:**
-1. Calibrate in air first. With the diverter on, air reaches the sensor through the vents by diffusion, so give it about a minute to settle. Or calibrate with the diverter off, which responds in seconds, but screw it back on before you measure, because it's what holds the sensor in. Then tap through to the calibrate page and hold to take the air sample.
+1. Calibrate in air first. With the diverter on, air reaches the sensor through the vents by diffusion, so give it about a minute to settle. Or calibrate with the diverter off, which responds in seconds, but screw it back on before you measure, because it's what holds the sensor in. Then swipe to the **MENU** and tap **CALIBRATE → 1-POINT** to take the air sample.
 2. Hold the analyzer firmly against the valve outlet, then crack the valve **just** enough to hear a gentle hiss. You want roughly 1–2 L/min; the sensor is rated for 0.5–2 SCFH. Don't open it further.
 3. Wait for STABLE (about 10–20 s), then read the value.
 4. Close the valve **before** pulling the analyzer away.
@@ -224,4 +232,10 @@ Each STEP part matches its OpenSCAD STL to within 0.7% of volume and has identic
    - 🔌 opens the serial monitor at 115200 baud.
 
    If the upload doesn't connect, hold the board's BOOT button while you plug in USB-C.
+
+   There are two editions, which differ only in the startup animation. The toolbar's ✓ and → use the default, the **FSS** edition. For the **Kyle Goodwin** edition, pick the `env:kyle` environment in the toolbar's environment switcher, or from a terminal in `firmware/`:
+   ```sh
+   pio run -e esp32-2424s012 -t upload   # FSS edition
+   pio run -e kyle -t upload             # Kyle Goodwin edition
+   ```
 5. **Enclosure:** open any `.scad` file and click *Preview in OpenSCAD*. This needs the OpenSCAD app installed, from openscad.org. After you change parameters, export the STLs from OpenSCAD.

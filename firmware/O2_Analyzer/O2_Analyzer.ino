@@ -8,9 +8,11 @@
  * Board: "ESP32C3 Dev Module", USB CDC On Boot: Enabled, Flash 4MB.
  *
  * Controls (touch screen):
- *   TAP         : next page: main -> detail (mV, cal, linearity) -> calibrate -> main
- *   LONG PRESS  : on the calibrate page, sample air (1-point), then optionally 100 % O2 (2-point).
- *                 Each sample waits for a stable reading and captures it automatically.
+ *   Swipe left/right between pages: main <-> DETAILS (if turned on) <-> MENU. On the menus, tap a button:
+ *     CALIBRATE    -> 1-POINT (air) or 2-POINT (air, then 100 % O2). Each sample waits for a
+ *                     stable reading and captures it automatically; tap to cancel.
+ *     DETAILS      -> on/off: the details page (mV, calibration, linearity, battery; remembered)
+ *     BACK
  * Serial (115200): 'c' = 1-point air cal (clears any O2 point), 'o' = add the 100 % O2 point, 'r' = reset cal
  * Power: the side button drives the IP5306 — short press turns on, hold 10 s turns off.
  */
@@ -47,7 +49,10 @@ const float LIN_BAD_PCT     = 5.0;    // ...red beyond +-5 %
 const uint32_t CAL_STABLE_MS = 5000;  // a calibration sample captures once the reading has stayed stable this long
 const uint32_t CAL_TIMEOUT_MS = 60000; // ...and gives up if it never settles
 const uint32_t SAMPLE_MS    = 100;
-const int   AVG_N           = 20;     // 2 s rolling window
+const int   AVG_N           = 20;     // 2 s rolling window (stability check)
+const uint32_t EMA_TAU_MS   = 5000;   // displayed/calibrated mV: exponential average, ~5 s time constant
+const float EMA_STEP_MV     = 0.5;    // a sample this far off (or 5 %) is a real change: catch up fast
+const float EMA_FAST        = 0.3;
 
 /* ---------- Display ---------- */
 Arduino_DataBus *bus = new Arduino_ESP32SPI(PIN_TFT_DC, PIN_TFT_CS, PIN_TFT_SCK, PIN_TFT_MOSI, GFX_NOT_DEFINED);
@@ -75,7 +80,14 @@ int   bufIdx = 0, bufCnt = 0;
 float mvNow = 0, o2Now = 0;
 float battV = 0;
 bool  adsOk = false;
-int   page  = 0;          // 0 main, 1 detail, 2 calibrate
+enum Screen { SCR_MAIN, SCR_DETAIL, SCR_MENU, SCR_CAL };
+Screen screen = SCR_MAIN;
+bool  showDetails = false; // tapping the main screen shows the details page before the menu
+bool  calTwo = false;      // the running calibration is 2-point
+bool  redraw = false;      // draw now instead of waiting for the next 250 ms tick
+uint32_t lastTouch = 0;
+const uint32_t MENU_TIMEOUT_MS = 30000;   // an untouched menu returns to the main screen
+const int SWIPE_PX = 40;                  // horizontal travel that makes a touch a swipe rather than a tap
 enum CalStep { CAL_MENU, CAL_AIR, CAL_AIR_OK, CAL_O2, CAL_O2_OK };
 CalStep calStep = CAL_MENU;
 uint32_t calStart = 0, calStableSince = 0;
@@ -109,6 +121,16 @@ static bool touchRead(uint8_t reg, uint8_t *out, int n) {
   for (int i = 0; i < n; i++) out[i] = i2cRead(i < n - 1);
   i2cStop();
   return true;
+}
+
+// The CST816 reports in the panel's native orientation; turn that into screen coordinates.
+static void touchToScreen(int &x, int &y) {
+  int t;
+  switch (DISPLAY_ROTATION & 3) {
+    case 1: t = x; x = y;       y = 239 - t; break;
+    case 2: x = 239 - x;        y = 239 - y; break;
+    case 3: t = x; x = 239 - y; y = t;       break;
+  }
 }
 
 /* ============================ Seven-segment digits ============================ */
@@ -213,10 +235,17 @@ void saveCal() {
   prefs.putFloat("o2", calO2Mv);
 }
 
-float avgMv() {
-  float s = 0; for (int i = 0; i < bufCnt; i++) s += buf[i];
-  return bufCnt ? s / bufCnt : 0;
+// Exponential moving average of the sensor mV. Slow (EMA_TAU_MS) to hold the reading steady, but a big
+// jump -- changing gas -- switches to EMA_FAST so it doesn't take 15 s to follow.
+float emaMv = NAN;
+void emaAdd(float mv) {
+  if (isnan(emaMv)) { emaMv = mv; return; }
+  float a = (float)SAMPLE_MS / EMA_TAU_MS;
+  if (fabsf(mv - emaMv) > max(EMA_STEP_MV, fabsf(emaMv) * 0.05f)) a = EMA_FAST;
+  emaMv += a * (mv - emaMv);
 }
+
+float avgMv() { return isnan(emaMv) ? 0 : emaMv; }
 
 float spreadMv() {
   float lo = 1e9, hi = -1e9;
@@ -255,6 +284,29 @@ bool calibrateO2() {
 
 void calStartSample(CalStep s) { calStep = s; calStart = millis(); calStableSince = 0; }
 
+/* ================================ Buttons ================================ */
+// Three full-width rows; sized to stay inside the gauge ring.
+const int BTN_X = 38, BTN_W = 164, BTN_H = 36, BTN_TOP = 72, BTN_PITCH = 42;
+int pressedRow = -1;
+
+void drawButton(int row, const char *label, const char *sub) {
+  int y = BTN_TOP + row * BTN_PITCH;
+  if (row == pressedRow) gfx->fillRoundRect(BTN_X, y, BTN_W, BTN_H, 8, 0x2104);
+  gfx->drawRoundRect(BTN_X, y, BTN_W, BTN_H, 8, C_ACCENT);
+  gfx->drawRoundRect(BTN_X + 1, y + 1, BTN_W - 2, BTN_H - 2, 7, C_ACCENT);
+  if (sub) { centerText(label, y + 5, 2, C_FG); centerText(sub, y + 24, 1, C_DIM); }
+  else       centerText(label, y + 11, 2, C_FG);
+}
+
+int buttonAt(int x, int y) {
+  if (x < BTN_X - 12 || x > BTN_X + BTN_W + 12) return -1;
+  for (int r = 0; r < 3; r++) {
+    int top = BTN_TOP + r * BTN_PITCH;
+    if (y >= top - 3 && y < top + BTN_H + 3) return r;
+  }
+  return -1;
+}
+
 // Runs the calibrate page's sampling steps. A cell creeps toward its final value, so the 2 s window can
 // look steady while it's still ~1 % short; requiring CAL_STABLE_MS of continuous stability lets that tail die out.
 void calTick() {
@@ -276,8 +328,7 @@ void calTick() {
 void drawCalPage() {
   char l[28];
   centerText("CALIBRATE", 44, 2, C_DIM);
-  snprintf(l, sizeof l, "%.2f mV", mvNow);
-  centerText(l, 70, 3, C_FG);
+  if (!(calStep == CAL_AIR_OK && calTwo)) { snprintf(l, sizeof l, "%.2f mV", mvNow); centerText(l, 70, 3, C_FG); }
   bool sampling = calStep == CAL_AIR || calStep == CAL_O2;
   if (sampling) {
     bool st = isStableRaw();
@@ -291,13 +342,19 @@ void drawCalPage() {
     if (calStep == CAL_O2) {
       snprintf(l, sizeof l, "%.2fx AIR (IDEAL %.2f)", mvNow / calMv, O2_CAL_PCT / AIR_O2);
       centerText(l, 148, 1, C_DIM);
+    } else {
+      centerText("KEEP SENSOR IN FRESH AIR", 148, 1, C_DIM);
     }
     centerText("TAP: CANCEL", 176, 1, C_DIM);
+  } else if (calStep == CAL_AIR_OK && calTwo) {
+    centerText("AIR SAVED", 70, 2, C_OK);
+    snprintf(l, sizeof l, "FLOW %.0f%% O2 OVER SENSOR", O2_CAL_PCT);
+    centerText(l, 94, 1, C_ACCENT);
+    drawButton(1, "START O2", "WAITS FOR STABLE");
+    drawButton(2, "FINISH", "KEEP 1-POINT");
   } else if (calStep == CAL_AIR_OK) {
     centerText("AIR SAVED", 104, 2, C_OK);
     centerText("1-POINT CAL DONE", 126, 1, C_DIM);
-    centerText("FOR 2-POINT: FLOW O2,", 144, 1, C_ACCENT);
-    centerText("THEN HOLD TO SAMPLE", 156, 1, C_ACCENT);
     centerText("TAP: FINISH", 176, 1, C_DIM);
   } else if (calStep == CAL_O2_OK) {
     float lin = linearityPct(), dev = fabsf(lin - 100);
@@ -307,30 +364,51 @@ void drawCalPage() {
     centerText(dev <= LIN_WARN_PCT ? "SENSOR LINEAR" : dev <= LIN_BAD_PCT ? "MARGINAL: RECHECK" : "NON-LINEAR: REPLACE",
                158, 1, linColor());
     centerText("TAP: FINISH", 176, 1, C_DIM);
-  } else {                                           // CAL_MENU
-    if (twoPoint()) {
-      centerText("NOW: 2-POINT CAL", 108, 1, C_DIM);
-      snprintf(l, sizeof l, "LIN %.1f%%  R2 %.4f", linearityPct(), calR2());
-      centerText(l, 120, 1, linColor());
-    } else {
-      centerText(calMv > 0 ? "NOW: 1-POINT CAL (AIR)" : "NOT CALIBRATED", 108, 1, calMv > 0 ? C_DIM : C_WARN);
-    }
-    centerText("HOLD: START AIR CAL", 144, 1, C_ACCENT);
-    centerText("SENSOR IN FRESH AIR", 156, 1, C_DIM);
-    centerText("TAP: BACK TO MAIN", 176, 1, C_DIM);
   }
 }
 
-void drawScreen() {
-  gfx->fillScreen(C_BG);
+void drawCalMenu() {
+  char l[28];
+  centerText("CALIBRATE", 44, 2, C_DIM);
+  drawButton(0, "1-POINT", "AIR ONLY");
+  snprintf(l, sizeof l, "AIR + %.0f%% O2", O2_CAL_PCT);
+  drawButton(1, "2-POINT", l);
+  drawButton(2, "BACK", nullptr);
+}
+
+// Size-2 text throughout so it reads at arm's length; the battery voltage replaces the % at the top.
+void drawDetailPage() {
+  char l[28];
+  centerText("DETAILS", 46, 2, C_DIM);
+  snprintf(l, sizeof l, "%.2f mV", mvNow);
+  centerText(l, 68, 3, C_FG);
+  if (calMv <= 0) { centerText("NOT CALIBRATED", 110, 2, C_WARN); return; }
+  snprintf(l, sizeof l, "AIR %.2f", calMv);
+  centerText(l, 104, 2, C_FG);
+  if (twoPoint()) {
+    snprintf(l, sizeof l, "O2 %.2f", calO2Mv);        centerText(l, 126, 2, C_FG);
+    snprintf(l, sizeof l, "LIN %.1f%%", linearityPct()); centerText(l, 148, 2, linColor());
+    snprintf(l, sizeof l, "R2 %.4f", calR2());         centerText(l, 170, 2, linColor());
+  } else {
+    centerText("1-POINT CAL", 132, 2, C_DIM);
+  }
+}
+
+void drawMenu() {
+  centerText("MENU", 44, 2, C_DIM);
+  drawButton(0, "CALIBRATE", twoPoint() ? "NOW 2-POINT" : calMv > 0 ? "NOW 1-POINT (AIR)" : "NOT CALIBRATED");
+  drawButton(1, showDetails ? "DETAILS: ON" : "DETAILS: OFF", nullptr);
+  drawButton(2, "BACK", nullptr);
+}
+
+// The ring, battery and page dots stay put while the page content slides between them.
+void drawChrome() {
   bool valid = adsOk && calMv > 0 && !isnan(o2Now);
-  bool stable = isStable();
-  bool sensorWeak = calMv > 0 && calMv < SENSOR_MIN_MV;
 
   // outer gauge ring: 0..100 %
   float frac = valid ? constrain(o2Now / 100.0, 0, 1) : 0;
   gfx->fillArc(120, 120, 119, 111, 135, 405, 0x2104);
-  if (frac > 0) gfx->fillArc(120, 120, 119, 111, 135, 135 + 270 * frac, stable ? C_ACCENT : C_WARN);
+  if (frac > 0) gfx->fillArc(120, 120, 119, 111, 135, 135 + 270 * frac, isStable() ? C_ACCENT : C_WARN);
 
   // battery (top)
   if (BATT_DIVIDER > 0 && battV > 2.5) {
@@ -339,11 +417,31 @@ void drawScreen() {
     gfx->drawRoundRect(100, 26, 34, 14, 3, C_DIM);
     gfx->fillRect(134, 30, 3, 6, C_DIM);
     gfx->fillRect(102, 28, max(1, 30 * p / 100), 10, c);
-    char b[8]; snprintf(b, sizeof b, "%d%%", p);
+    char b[8];
+    if (screen == SCR_DETAIL) snprintf(b, sizeof b, "%.2fV", battV);
+    else                                   snprintf(b, sizeof b, "%d%%", p);
     gfx->setTextSize(1); gfx->setTextColor(C_DIM); gfx->setCursor(140, 30); gfx->print(b);
   }
 
-  if (page == 0) {
+  // page dots (not on the calibration screens, which aren't swipeable pages)
+  if (screen != SCR_CAL) {
+    Screen p[3]; int n = pageList(p);
+    for (int i = 0; i < n; i++) {
+      int x = 120 - (n - 1) * 5 + i * 10;
+      if (p[i] == screen) gfx->fillCircle(x, 218, 2, C_FG);
+      else                gfx->drawCircle(x, 218, 2, C_DIM);
+    }
+  }
+}
+
+// Everything inside the ring for the current screen, on a cleared canvas.
+void drawContent() {
+  gfx->fillScreen(C_BG);
+  bool valid = adsOk && calMv > 0 && !isnan(o2Now);
+  bool stable = isStable();
+  bool sensorWeak = calMv > 0 && calMv < SENSOR_MIN_MV;
+
+  if (screen == SCR_MAIN) {
     centerText("O2", 50, 2, C_DIM);
     drawBigNumber(o2Now, 106, 76, valid ? (sensorWeak ? C_WARN : C_FG) : C_DIM, valid);
     gfx->setTextSize(3); gfx->setTextColor(C_DIM); gfx->setCursor(188, 125); gfx->print("%");   // clear of the last digit, bottoms aligned
@@ -363,16 +461,12 @@ void drawScreen() {
         centerTextAt("@1.6", 154, 176, 1, C_DIM);
       }
     }
-  } else if (page == 1) {
-    char l[28];
-    centerText("DETAIL", 44, 2, C_DIM);
-    snprintf(l, sizeof l, "%.2f mV", mvNow);              centerText(l, 76, 3, C_FG);
-    snprintf(l, sizeof l, "air cal %.2f mV", calMv);      centerText(l, 116, 1, C_DIM);
-    if (calO2Mv > 0) { snprintf(l, sizeof l, "O2 cal %.2f mV", calO2Mv); centerText(l, 130, 1, C_DIM); }
-    snprintf(l, sizeof l, "%.1f %%", o2Now);              centerText(valid ? l : "--", 146, 2, C_FG);
-    if (BATT_DIVIDER > 0) { snprintf(l, sizeof l, "batt %.2f V", battV); centerText(l, 172, 1, C_DIM); }
-    if (twoPoint()) { snprintf(l, sizeof l, "LIN %.1f%%  R2 %.4f", linearityPct(), calR2()); centerText(l, 186, 1, linColor()); }
-    else if (calMv > 0) centerText("1-POINT CAL (AIR)", 186, 1, C_DIM);
+  } else if (screen == SCR_DETAIL) {
+    drawDetailPage();
+  } else if (screen == SCR_MENU) {
+    drawMenu();
+  } else if (calStep == CAL_MENU) {
+    drawCalMenu();
   } else {
     drawCalPage();
   }
@@ -385,27 +479,67 @@ void drawScreen() {
   else if (sensorWeak)         { st = "SENSOR WEAK";  sc = C_WARN; }
   else if (stable)             { st = "STABLE";       sc = C_OK; }
   else                         { st = "SETTLING";     sc = C_WARN; }
-  if (page == 2)               { st = "";             sc = C_BG; }   // the calibrate page has its own prompts
+  if (screen >= SCR_MENU)      { st = "";             sc = C_BG; }   // menus and calibration have their own prompts
   if (millis() < msgUntil)     { st = msg;            sc = C_ACCENT; }
   centerText(st, 200, 1, sc);
+}
 
-  // page dots
-  for (int i = 0; i < 3; i++) {
-    if (i == page) gfx->fillCircle(112 + i * 8, 218, 2, C_FG);
-    else           gfx->drawCircle(112 + i * 8, 218, 2, C_DIM);
+void drawScreen() { drawContent(); drawChrome(); gfx->flush(); }
+
+// Page turn: the old page slides out as the new one slides in from the side (dir +1 = from the right).
+// Needs a second 240x240 buffer for the old page, in strips because the heap has no single
+// 115 KB block left after the canvas; without it, pages just switch.
+const uint32_t SLIDE_MS = 260;
+const int SNAP_ROWS = 30, SNAP_N = 240 / SNAP_ROWS;
+uint16_t *slideSnap[SNAP_N] = {};
+bool slideOk = false;
+
+void allocSlide() {
+  slideOk = true;
+  for (int i = 0; i < SNAP_N && slideOk; i++) slideOk = (slideSnap[i] = (uint16_t *)malloc(SNAP_ROWS * 240 * 2));
+  if (!slideOk) for (int i = 0; i < SNAP_N; i++) { free(slideSnap[i]); slideSnap[i] = nullptr; }
+}
+
+void slideTo(Screen to, int dir) {
+  if (!slideOk || to == screen) { screen = to; redraw = true; return; }
+  uint16_t *fb = ((Arduino_Canvas *)gfx)->getFramebuffer();
+  drawContent();
+  for (int i = 0; i < SNAP_N; i++) memcpy(slideSnap[i], fb + i * SNAP_ROWS * 240, SNAP_ROWS * 240 * 2);
+  screen = to;
+  for (uint32_t t0 = millis();;) {
+    float p = min(1.0f, (millis() - t0) / (float)SLIDE_MS);
+    int off = lroundf(240 * (1 - powf(1 - p, 3)));   // ease out
+    drawContent();
+    for (int y = 0; y < 240; y++) {
+      uint16_t *row = fb + y * 240, *old = slideSnap[y / SNAP_ROWS] + (y % SNAP_ROWS) * 240;
+      if (dir > 0) { memmove(row + 240 - off, row, off * 2); memcpy(row, old + off, (240 - off) * 2); }
+      else         { memmove(row, row + 240 - off, off * 2); memcpy(row + off, old, (240 - off) * 2); }
+    }
+    drawChrome();
+    gfx->flush();
+    if (p >= 1) break;
   }
-
-  gfx->flush();
 }
 
 /* ============================== Boot animation ============================== */
-// The logo fades in and holds, then cross-fades into the animation: bubbles rise,
-// two oxygen atoms bond and burst into the gauge ring, then the initials are traced
-// in light. About 8 s in all; a tap skips it.
-#define BOOT_INITIALS "FSS"          // 1-5 letters or digits
+// The logo fades in and holds, then cross-fades into the animation. Two versions, picked by edition
+// (build with -DEDITION_KYLE, or `pio run -e kyle`, for the second):
+//  - Classic (BOOT_NAME ""): two oxygen atoms bond and burst into the gauge ring, then the initials
+//    are traced in light, the title types out and BOOT_LINE fades in.
+//  - Name (BOOT_NAME set): light shafts sway down through the water, bubbles rise and settle into the
+//    name, a glint sweeps across it and the letters fuse into solid strokes. The name then settles
+//    where the initials would be (BOOT_INITIALS "") or glides down under them, as the ring sweeps round.
+// About 8-11 s in all; a tap skips it.
+#ifdef EDITION_KYLE
+#define BOOT_INITIALS ""             // the name takes the initials' place
+#define BOOT_NAME     "KYLE GOODWIN"
+#else
+#define BOOT_INITIALS "FSS"          // 1-5 letters or digits ("" with a BOOT_NAME: the name takes their place)
+#define BOOT_NAME     ""             // A-Z/0-9, one or two words ("" = classic animation)
+#endif
 #define BOOT_TITLE    "O2 ANALYZER"
-#define BOOT_LINE     "DIVE SAFE"    // small line under the title ("" for none)
-#define BOOT_MS       5000
+#define BOOT_LINE     "DIVE SAFE"    // small line under the title ("" for none; the name takes it if both are set)
+#define BOOT_MS       (strlen(BOOT_NAME) ? 7800 : 5000)
 #define LOGO_MS       3000           // logo on screen (fade-in + hold) before the cross-fade starts
 #define LOGO_IN_MS    400
 #define LOGO_XFADE_MS 800            // overlaps the first LOGO_XFADE_MS of the animation
@@ -489,8 +623,12 @@ static void typeText(const char *s, int y, uint8_t size, uint16_t col, int n) {
   for (int i = 0; s[i] && i < n; i++) gfx->print(s[i]);
 }
 
-void drawBootFrame(uint32_t t) {
-  const uint16_t WHITE = 0xFFFF, GLOW = rgb565(0, 70, 96), DEEP = rgb565(0, 4, 18), SHALLOW = rgb565(0, 46, 78);
+static const uint16_t B_WHITE = 0xFFFF, B_GLOW = 0x022C /* rgb565(0, 70, 96) */, B_DEEP = 0x0022 /* rgb565(0, 4, 18) */;
+
+static void bootFinale(float t, const char *line);
+
+void drawBootClassic(uint32_t t) {
+  const uint16_t WHITE = B_WHITE, DEEP = B_DEEP, SHALLOW = rgb565(0, 46, 78);
   const float fadeIn = ramp(t, 0, 500);
 
   // 1. Water: vertical gradient, lighter at the surface
@@ -526,6 +664,17 @@ void drawBootFrame(uint32_t t) {
     uint16_t c = mix565(mix565(WHITE, C_ACCENT, f), DEEP, f * f);
     for (int d = 0; d < 3; d++) gfx->drawCircle(120, 120, rr - d, c);
   }
+
+  bootFinale(t, BOOT_LINE);
+
+  // 9. Iris closes to black
+  float iris = ramp(t, BOOT_MS - 550, BOOT_MS);
+  if (iris > 0) gfx->fillArc(120, 120, 121, max(1, (int)lroundf(121 * (1 - iris * iris))), 0, 360, C_BG);
+}
+
+// Ring sweep, initials, title and the optional small line: steps 5-8, on the classic animation's clock.
+static void bootFinale(float t, const char *line) {
+  const uint16_t WHITE = B_WHITE, GLOW = B_GLOW, DEEP = B_DEEP;
 
   // 5. Gauge ring sweeps round from the top, ticks light up behind it
   if (t >= 1500) {
@@ -573,7 +722,7 @@ void drawBootFrame(uint32_t t) {
 
   // 7. Twinkles around the letters once they're finished
   const uint32_t tDone = LT0 + (n - 1) * LSTEP + LDUR;
-  for (int i = 0; i < 7; i++) {
+  for (int i = 0; i < 7 && n > 0; i++) {
     uint32_t h = hash32(i * 104729 + 3);
     float st = (float)tDone - 200 + h % 900, life = ramp(t, st, st + 500);
     if (life <= 0 || life >= 1) continue;
@@ -586,13 +735,158 @@ void drawBootFrame(uint32_t t) {
   int len = strlen(BOOT_TITLE);
   int typed = ramp(t, TT, TT + len * 45) * len;
   if (typed > 0) typeText(BOOT_TITLE, 136, 2, C_FG, typed);
-  if (typed > 0 && typed < len && ((t / 80) & 1)) gfx->fillRect(120 - len * 6 + typed * 12, 136, 10, 14, C_ACCENT);
+  if (typed > 0 && typed < len && (((int)t / 80) & 1)) gfx->fillRect(120 - len * 6 + typed * 12, 136, 10, 14, C_ACCENT);
   float lineF = ramp(t, TT + len * 45, TT + len * 45 + 500);
-  if (strlen(BOOT_LINE) && lineF > 0) typeText(BOOT_LINE, 162, 1, mix565(DEEP, C_FG, lineF * 0.7f), 99);
+  if (strlen(line) && lineF > 0) typeText(line, 162, 1, mix565(DEEP, C_FG, lineF * 0.7f), 99);
+}
 
-  // 9. Iris closes to black
+/* ---- Name animation (BOOT_NAME) ---- */
+// Each letter has a big box (the name on two lines, centre screen) and a small one (one line, under the title).
+struct BootLetter { const char *g; float bx, by, bw, bh, sx, sy, sw, sh; };
+struct BootDot { int16_t x, y; };
+static BootLetter bootL[28];
+static BootDot bootD[360];
+static int bootLN = 0, bootDN = 0;
+static float nameTop = 0, nameGlintY = 167;
+
+// Dots every `sp` px along a glyph's strokes, for the bubbles to settle on.
+static void sampleGlyph(const char *g, float x, float y, float w, float h, float sp) {
+  float px = 0, py = 0, carry = 0;
+  bool pen = false;
+  for (int i = 0; g[i];) {
+    if (g[i] == '/') { pen = false; i++; continue; }
+    if (g[i] == ' ') { i++; continue; }
+    float qx = x + (g[i] - '0') * w / 4, qy = y + (g[i + 1] - '0') * h / 8;
+    i += 2;
+    if (!pen) carry = 0;
+    else {
+      float L = hypotf(qx - px, qy - py), d = carry;
+      for (; d <= L && bootDN < 360; d += sp) bootD[bootDN++] = {(int16_t)lroundf(px + (qx - px) * d / max(L, 0.01f)),
+                                                                (int16_t)lroundf(py + (qy - py) * d / max(L, 0.01f))};
+      carry = d - L;
+    }
+    px = qx; py = qy; pen = true;
+  }
+}
+
+static void layoutName() {
+  const char *name = BOOT_NAME;
+  int len = strlen(name), sp = len;
+  for (int i = 0; i < len; i++) if (name[i] == ' ') { sp = i; break; }
+  int n1 = sp, n2 = max(0, len - sp - 1);
+  // big: line 1 up to 32 px per letter in 150 px, line 2 up to 26 px in 176 px; gaps are 0.3 of a letter
+  float cw1 = min(32.0f, 150 / (n1 + (n1 - 1) * 0.3f)), cw2 = n2 ? min(26.0f, 176 / (n2 + (n2 - 1) * 0.3f)) : 0;
+  float h1 = cw1 * 1.6f, h2 = cw2 * 1.6f, gapY = n2 ? 14 : 0;
+  nameTop = 116 - (h1 + gapY + h2) / 2;
+  // small: one line under the title, the space as one letter's gap
+  float cws = min(10.0f, 168 / (len + (len - 1) * 0.4f)), hs = cws * 1.6f, xs = 120 - (len * cws + (len - 1) * cws * 0.4f) / 2;
+  // with no initials the name keeps its two lines, shrunk into the initials' place above the title
+  const bool keep = !strlen(BOOT_INITIALS);
+  const float K = 0.72f, top = 46;
+  nameGlintY = keep ? top + (h1 + gapY + h2) * K / 2 : 167;
+  bootLN = 0; bootDN = 0;
+  for (int i = 0; i < len && bootLN < 28; i++) {
+    if (name[i] == ' ') continue;
+    bool second = i > sp;
+    int k = second ? i - sp - 1 : i, n = second ? n2 : n1;
+    float cw = second ? cw2 : cw1, h = second ? h2 : h1;
+    BootLetter &L = bootL[bootLN++];
+    L.g = glyph(name[i]);
+    L.bw = cw; L.bh = h;
+    L.bx = 120 - (n * cw + (n - 1) * cw * 0.3f) / 2 + k * cw * 1.3f;
+    L.by = second ? nameTop + h1 + gapY : nameTop;
+    if (keep) { L.sw = cw * K; L.sh = h * K; L.sx = 120 + (L.bx - 120) * K; L.sy = top + (L.by - nameTop) * K; }
+    else      { L.sw = cws; L.sh = hs; L.sx = xs + i * cws * 1.4f; L.sy = 160; }
+    sampleGlyph(L.g, L.bx + 3, L.by + 3, L.bw - 6, L.bh - 6, 5);
+  }
+}
+
+// Sunlit water: a depth gradient with light shafts that sway and fade on the way down.
+static void bootWater(float t, float fadeIn) {
+  const uint16_t SHALLOW = rgb565(0, 52, 88), LIGHT = rgb565(120, 210, 235);
+  for (int y = 0; y < 240; y += 3) {
+    float depth = y / 240.0f;
+    uint16_t base = mix565(0, mix565(SHALLOW, B_DEEP, depth), fadeIn);
+    gfx->fillRect(0, y, 240, 3, base);
+    float fall = (1 - depth) * (1 - depth) * fadeIn;
+    for (int k = 0; k < 4; k++) {
+      float cx = 30 + k * 58 + 16 * sinf(t * 0.0007f + k * 1.7f) + y * 0.32f;
+      float hw = 5 + y * 0.07f + 3 * sinf(t * 0.0011f + k);
+      float I = fall * (0.22f + 0.12f * sinf(t * 0.0013f + k * 2.1f));
+      gfx->fillRect(lroundf(cx - hw * 1.8f), y, lroundf(hw * 3.6f), 3, mix565(base, LIGHT, I * 0.45f));
+      gfx->fillRect(lroundf(cx - hw), y, lroundf(hw * 2), 3, mix565(base, LIGHT, I));
+    }
+  }
+}
+
+static void drawName(float m, int pen, uint16_t col, uint16_t glow) {
+  float e = m * m * (3 - 2 * m);                     // smoothstep from the big layout to the small one
+  for (int i = 0; i < bootLN; i++) {
+    const BootLetter &L = bootL[i];
+    float x = L.bx + (L.sx - L.bx) * e, y = L.by + (L.sy - L.by) * e, w = L.bw + (L.sw - L.bw) * e, h = L.bh + (L.sh - L.bh) * e;
+    float in = 3 - 2 * e, tx, ty;                    // the bubbles' inset, easing to the small pen's
+    if (glow) traceGlyph(L.g, x + in, y + in, w - 2 * in, h - 2 * in, 1e9, pen + 2, glow, &tx, &ty);
+    traceGlyph(L.g, x + in, y + in, w - 2 * in, h - 2 * in, 1e9, pen, col, &tx, &ty);
+  }
+}
+
+void drawBootName(uint32_t t) {
+  const uint16_t WHITE = B_WHITE, DEEP = B_DEEP, BUBBLE = rgb565(110, 190, 215);
+  const uint32_t T_GLINT = 2500, T_SOLID = 2800, T_MOVE = 3300, T_MOVED = 4000, SHIFT = 2300, T_GLINT2 = 6300;
+  if (t == 0 || !bootLN) layoutName();
+  bootWater(t, ramp(t, 0, 500));
+
+  // ambient bubbles behind everything
+  for (int i = 0; i < 10; i++) {
+    uint32_t h = hash32(i * 7919 + 17);
+    int r = 1 + h % 3, speed = 25 + (h >> 8) % 40;
+    float y = 250 - fmodf(t * speed / 1000.0f + (h >> 16) % 260, 270), x = 20 + (h >> 4) % 200 + 4 * sinf(t * 0.004f + i);
+    gfx->drawCircle(lroundf(x), lroundf(y), r, mix565(DEEP, BUBBLE, 0.5f * ramp(t, 0, 500)));
+  }
+
+  // 1. Bubbles rise and settle into the name; a glint of light sweeps across it
+  if (t < T_SOLID + 400) {
+    float fade = ramp(t, T_SOLID, T_SOLID + 400), gx = -60 + 380 * ramp(t, T_GLINT, T_GLINT + 600);
+    for (int i = 0; i < bootDN; i++) {
+      uint32_t h = hash32(i * 2654435761u + 99);
+      float sx = 20 + h % 200, sy = 250 + (h >> 8) % 150;
+      float ta = 500 + (h >> 16) % 1500 + (bootD[i].y - nameTop) * 3, p = ramp(t, ta - 1200, ta);
+      if (p <= 0) continue;
+      float e = p < 0.5f ? 2 * p * p : 1 - 2 * (1 - p) * (1 - p);
+      float x = sx + (bootD[i].x - sx) * e + 10 * sinf(t * 0.006f + i) * (1 - e), y = sy + (bootD[i].y - sy) * e;
+      if (p < 1) { gfx->drawCircle(lroundf(x), lroundf(y), lroundf(2 + 2 * (1 - e)), mix565(BUBBLE, WHITE, e)); continue; }
+      uint16_t c = mix565(WHITE, C_ACCENT, ramp(t, ta, ta + 500));
+      float d = fabsf(x - gx + (y - 120) * 0.4f);
+      if (d < 18) c = mix565(c, WHITE, 1 - d / 18);
+      c = mix565(c, DEEP, fade);
+      gfx->fillCircle(lroundf(x), lroundf(y), d < 9 ? 3 : 2, c);
+    }
+    if (t >= T_GLINT && t < T_GLINT + 600) sparkle(lroundf(gx), lroundf(nameTop + 10 + 0.3f * (gx - 60)), 7, WHITE);
+  }
+
+  // 2. The dots fuse into solid strokes, then the name glides down under the title
+  if (t >= T_SOLID) {
+    float f = ramp(t, T_SOLID, T_SOLID + 400), m = ramp(t, T_MOVE, T_MOVED);
+    int pen = strlen(BOOT_INITIALS) ? lroundf(2 - m) : 2;
+    uint16_t col = mix565(mix565(B_GLOW, WHITE, f), C_ACCENT, m);
+    drawName(m, pen, col, mix565(DEEP, B_GLOW, f * (1 - 0.5f * m)));
+    // a last glint along the finished line
+    if (t >= T_GLINT2 && t < T_GLINT2 + 700) {
+      float gx = 30 + 180 * ramp(t, T_GLINT2, T_GLINT2 + 700);
+      sparkle(lroundf(gx), lroundf(nameGlintY), lroundf(2 + 4 * sinf(PI * ramp(t, T_GLINT2, T_GLINT2 + 700))), WHITE);
+    }
+  }
+
+  // 3. Ring, initials and title, as in the classic animation; the small line only if the name isn't there
+  if (t >= SHIFT + 1500) bootFinale(t - SHIFT, strlen(BOOT_INITIALS) ? "" : BOOT_LINE);
+
   float iris = ramp(t, BOOT_MS - 550, BOOT_MS);
   if (iris > 0) gfx->fillArc(120, 120, 121, max(1, (int)lroundf(121 * (1 - iris * iris))), 0, 360, C_BG);
+}
+
+void drawBootFrame(uint32_t t) {
+  if (strlen(BOOT_NAME)) drawBootName(t);
+  else                   drawBootClassic(t);
 }
 
 static bool fingerDown() {
@@ -627,7 +921,7 @@ void bootAnimation() {
     }
     gfx->flush();
   }
-  for (uint32_t w = millis(); fingerDown() && millis() - w < 3000;) delay(20);   // don't let the skip tap change page
+  for (uint32_t w = millis(); fingerDown() && millis() - w < 3000;) delay(20);   // don't let the skip tap open the menu
   gfx->fillScreen(C_BG); gfx->flush();
 }
 
@@ -637,6 +931,9 @@ void setup() {
   pinMode(PIN_TFT_BL, OUTPUT); digitalWrite(PIN_TFT_BL, HIGH);
 
   gfx->begin(40000000);
+  allocSlide();
+  Serial.printf("slide buffer %s, free heap %u, largest block %u\n", slideOk ? "ok" : "FAILED",
+                ESP.getFreeHeap(), ESP.getMaxAllocHeap());
   gfx->fillScreen(C_BG); gfx->flush();
 
   pinMode(PIN_TP_RST, OUTPUT); digitalWrite(PIN_TP_RST, LOW); delay(10); digitalWrite(PIN_TP_RST, HIGH); delay(50);
@@ -652,34 +949,80 @@ void setup() {
   prefs.begin("o2cal", false);
   calMv   = prefs.getFloat("air", 0);
   calO2Mv = prefs.getFloat("o2", 0);
+  showDetails = prefs.getBool("det", false);
+}
+
+// The swipeable pages, left to right. The details page is there only when turned on.
+int pageList(Screen *p) {
+  int n = 0;
+  p[n++] = SCR_MAIN;
+  if (showDetails) p[n++] = SCR_DETAIL;
+  p[n++] = SCR_MENU;
+  return n;
+}
+
+// dir +1 = finger moved left (next page), -1 = finger moved right (previous page). No wrap-around.
+void onSwipe(int dir) {
+  if (screen == SCR_CAL) { if (calStep == CAL_MENU && dir < 0) slideTo(SCR_MENU, -1); return; }
+  Screen p[3]; int n = pageList(p);
+  for (int i = 0; i < n; i++)
+    if (p[i] == screen && i + dir >= 0 && i + dir < n) { slideTo(p[i + dir], dir); return; }
+}
+
+// A tap acts on release, on the button it started on (so sliding off cancels it).
+void onTap(int row) {
+  if (screen == SCR_MAIN || screen == SCR_DETAIL) return;   // these pages change by swiping
+  if (screen == SCR_MENU) {
+    if (row == 0) { calStep = CAL_MENU; slideTo(SCR_CAL, 1); }
+    if (row == 1) { showDetails = !showDetails; prefs.putBool("det", showDetails); }
+    if (row == 2) slideTo(SCR_MAIN, -1);
+    return;
+  }
+  switch (calStep) {
+    case CAL_MENU:
+      if (row == 0 || row == 1) { calTwo = row == 1; calStartSample(CAL_AIR); }
+      if (row == 2) slideTo(SCR_MENU, -1);
+      break;
+    case CAL_AIR: calStep = CAL_MENU;   break;      // cancel, nothing changed
+    case CAL_O2:  calStep = CAL_AIR_OK; break;      // cancel, keep the air cal
+    case CAL_AIR_OK:
+      if (!calTwo)       screen = SCR_MAIN;
+      else if (row == 1) calStartSample(CAL_O2);
+      else if (row == 2) screen = SCR_MAIN;
+      break;
+    case CAL_O2_OK: screen = SCR_MAIN; break;
+  }
 }
 
 void handleTouch() {
   static bool down = false;
   static uint32_t downAt = 0;
-  static bool longDone = false;
-  uint8_t d[1];
+  static int x = 0, y = 0, sx = 0, sy = 0;
+  uint8_t d[5];
   // CST816 sleeps between touches; INT goes low while touched/updating
   if (digitalRead(PIN_TP_INT) == HIGH && !down) return;
-  if (!touchRead(0x02, d, 1)) { if (down) { down = false; } return; }
+  if (!touchRead(0x02, d, 5)) { if (down) { down = false; pressedRow = -1; } return; }
   bool finger = d[0] > 0;
-  if (finger && !down) { down = true; downAt = millis(); longDone = false; }
-  else if (finger && down && !longDone && millis() - downAt > 1500) {
-    longDone = true;
-    if (page == 2) {
-      if (calStep == CAL_MENU || calStep == CAL_O2_OK) calStartSample(CAL_AIR);
-      else if (calStep == CAL_AIR_OK)                  calStartSample(CAL_O2);
-    } else if (page == 0) {
-      flash("CAL: TAP TO PAGE 3");
-    }
+  if (finger) {
+    x = ((d[1] & 0x0F) << 8) | d[2]; y = ((d[3] & 0x0F) << 8) | d[4];
+    touchToScreen(x, y);
   }
-  else if (!finger && down) {
+  if (finger && !down) {
+    down = true; downAt = millis(); lastTouch = downAt; sx = x; sy = y;
+    pressedRow = buttonAt(x, y); redraw = true;
+  } else if (!finger && down) {
     down = false;
-    if (!longDone && millis() - downAt < 600) {
-      if (page == 2 && calStep == CAL_AIR)      calStep = CAL_MENU;     // cancel, nothing changed
-      else if (page == 2 && calStep == CAL_O2)  calStep = CAL_AIR_OK;   // cancel, keep the air cal
-      else { page = (page + 1) % 3; calStep = CAL_MENU; }
+    int row = pressedRow;
+    pressedRow = -1; redraw = true; lastTouch = millis();
+    int dx = x - sx, dy = y - sy;
+    if (abs(dx) >= SWIPE_PX && abs(dx) > 2 * abs(dy)) {
+      Serial.printf("swipe dx=%d dy=%d\n", dx, dy);
+      onSwipe(dx < 0 ? 1 : -1);
+      return;
     }
+    Serial.printf("tap x=%d y=%d row=%d\n", x, y, row);
+    if (row >= 0 && buttonAt(x, y) != row) return;   // slid off the button
+    if (millis() - downAt < 1500) onTap(row);
   }
 }
 
@@ -688,6 +1031,8 @@ void loop() {
 
   handleTouch();
   calTick();
+  bool idleMenu = screen == SCR_MENU || (screen == SCR_CAL && calStep == CAL_MENU);
+  if (idleMenu && millis() - lastTouch > MENU_TIMEOUT_MS) { screen = SCR_MAIN; redraw = true; }
 
   if (millis() - tSample >= SAMPLE_MS) {
     tSample = millis();
@@ -695,6 +1040,7 @@ void loop() {
       ads.setGain(GAIN_SIXTEEN);                       // ±256 mV, 7.8 µV/LSB
       float mv = ads.computeVolts(ads.readADC_Differential_0_1()) * 1000.0;
       buf[bufIdx] = mv; bufIdx = (bufIdx + 1) % AVG_N; if (bufCnt < AVG_N) bufCnt++;
+      emaAdd(mv);
       mvNow = avgMv();
       o2Now = mvToO2(mvNow);
 
@@ -722,6 +1068,7 @@ void loop() {
     if (c == 'r') { calMv = 0; calO2Mv = 0; saveCal(); flash("CAL RESET"); }
   }
 
+  if (redraw) { redraw = false; drawScreen(); }
   if (millis() - tDraw >= 250) {
     tDraw = millis();
     drawScreen();

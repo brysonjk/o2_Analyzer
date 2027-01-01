@@ -270,7 +270,8 @@ const FONT = [
 
 /* ---------- Firmware constants (O2_Analyzer.ino) ---------- */
 const AIR_O2 = 20.9, BATT_DIVIDER = 2.0, SENSOR_MIN_MV = 7.0;
-const STABLE_BAND_PCT = 0.15, SAMPLE_MS = 100, AVG_N = 20, EMA_TAU_MS = 5000, EMA_STEP_MV = 0.5, EMA_FAST = 0.3;
+const STABLE_BAND_PCT = 0.15, STABLE_LAG_PCT = 0.10, SAMPLE_MS = 100, AVG_N = 20;
+const EMA_TAU_MS = 5000, EMA_STEP_MV = 0.5, EMA_FAST = 0.3, EMA_STEP_N = 3;
 const O2_CAL_PCT = 100.0, LIN_WARN_PCT = 2.0, LIN_BAD_PCT = 5.0, CAL_STABLE_MS = 5000, CAL_TIMEOUT_MS = 60000;
 const CAL_MENU = 0, CAL_AIR = 1, CAL_AIR_OK = 2, CAL_O2 = 3, CAL_O2_OK = 4;
 let calStep = CAL_MENU, calStart = 0, calStableSince = 0;
@@ -300,7 +301,7 @@ const prefs = {
 /* ---------- Firmware state ---------- */
 let bootAt = performance.now();
 const millis = () => performance.now() - bootAt;
-let calMv, calO2Mv, buf, bufIdx, bufCnt, mvNow, o2Now, battV, adsOk, msgUntil, msg;
+let calMv, calO2Mv, buf, emaBuf, bufIdx, bufCnt, mvNow, o2Now, battV, adsOk, msgUntil, msg;
 const SCR_MAIN = 0, SCR_DETAIL = 1, SCR_MENU = 2, SCR_CAL = 3;
 let screen = SCR_MAIN, showDetails = false, calTwo = false, redraw = false, lastTouch = 0;
 const MENU_TIMEOUT_MS = 30000, SWIPE_PX = 40;
@@ -734,27 +735,31 @@ function linColor() {
 
 function flash(s) { msg = s.slice(0, 23); msgUntil = millis() + 2500; }
 function saveCal() { prefs.put("air", calMv); prefs.put("o2", calO2Mv); }
-let emaMv = NaN;
+let emaMv = NaN, emaRun = 0;
 function emaAdd(mv) {
   if (isNaN(emaMv)) { emaMv = mv; return; }
+  const d = mv - emaMv;
   let a = SAMPLE_MS / EMA_TAU_MS;
-  if (Math.abs(mv - emaMv) > Math.max(EMA_STEP_MV, Math.abs(emaMv) * 0.05)) a = EMA_FAST;
-  emaMv += a * (mv - emaMv);
+  if (Math.abs(d) <= Math.max(EMA_STEP_MV, Math.abs(emaMv) * 0.05)) emaRun = 0;
+  else if (d > 0) emaRun = emaRun > 0 ? emaRun + 1 : 1;
+  else emaRun = emaRun < 0 ? emaRun - 1 : -1;
+  if (Math.abs(emaRun) >= EMA_STEP_N) { a = EMA_FAST; emaRun = Math.sign(emaRun) * EMA_STEP_N; }
+  emaMv += a * d;
 }
 function avgMv() { return isNaN(emaMv) ? 0 : emaMv; }
 
-function spreadMv() {
-  let lo = 1e9, hi = -1e9;
-  for (let i = 0; i < bufCnt; i++) { lo = Math.min(lo, buf[i]); hi = Math.max(hi, buf[i]); }
-  return hi - lo;
+function settled(mvPerPct) {
+  if (bufCnt < AVG_N) return false;
+  let lo = 1e9, hi = -1e9, sum = 0;
+  for (let i = 0; i < AVG_N; i++) { lo = Math.min(lo, emaBuf[i]); hi = Math.max(hi, emaBuf[i]); sum += buf[i]; }
+  return hi - lo < STABLE_BAND_PCT * mvPerPct && Math.abs(sum / AVG_N - emaMv) < STABLE_LAG_PCT * mvPerPct;
 }
 function isStable() {
-  if (bufCnt < AVG_N || calMv <= 0) return false;
-  return spreadMv() * AIR_O2 / calMv < STABLE_BAND_PCT;
+  return calMv > 0 && settled(calMv / AIR_O2);
 }
 function isStableRaw() {
   const mv = avgMv();
-  return bufCnt >= AVG_N && mv > 0.3 && spreadMv() < mv * STABLE_BAND_PCT / AIR_O2;
+  return mv > 0.3 && settled(mv / AIR_O2);
 }
 
 function calibrateAir() {
@@ -968,7 +973,7 @@ function drawScreen() {
 
 function setup() {
   bootAt = performance.now();
-  buf = new Array(AVG_N).fill(0); bufIdx = 0; bufCnt = 0; emaMv = NaN;
+  buf = new Array(AVG_N).fill(0); emaBuf = new Array(AVG_N).fill(0); bufIdx = 0; bufCnt = 0; emaMv = NaN; emaRun = 0;
   mvNow = 0; o2Now = 0; battV = 0; screen = SCR_MAIN; slide = null; pressedRow = -1; msgUntil = 0; msg = ""; calStep = CAL_MENU;
   tSample = 0; tDraw = 0; bdiv = 0;
   touch = { down: false, downAt: 0, x: 0, y: 0 };
@@ -1044,8 +1049,9 @@ function loop() {
     tSample = millis();
     if (adsOk) {
       const mv = readDiffMv();
-      buf[bufIdx] = mv; bufIdx = (bufIdx + 1) % AVG_N; if (bufCnt < AVG_N) bufCnt++;
       emaAdd(mv);
+      buf[bufIdx] = mv; emaBuf[bufIdx] = emaMv;
+      bufIdx = (bufIdx + 1) % AVG_N; if (bufCnt < AVG_N) bufCnt++;
       mvNow = avgMv();
       o2Now = mvToO2(mvNow);
       if (BATT_DIVIDER > 0) {

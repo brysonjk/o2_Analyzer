@@ -42,7 +42,8 @@ const float AIR_O2          = 20.9;   // % in dry air
 const float BATT_DIVIDER    = 2.0;    // 100k / 100k divider on ADS A2 (set 0 to disable)
 const float SENSOR_MIN_MV   = 7.0;    // in air; below = sensor worn out
 const float SENSOR_MAX_MV   = 14.5;   // in air; above = suspicious
-const float STABLE_BAND_PCT = 0.15;   // max spread over the window to call it "stable"
+const float STABLE_BAND_PCT = 0.15;   // "stable": the smoothed reading moved less than this (% O2) over the window...
+const float STABLE_LAG_PCT  = 0.10;   // ...and is within this (% O2) of the plain average of the raw samples
 const float O2_CAL_PCT      = 100.0;  // O2 % of the gas used for the 2-point cal (e.g. 99.5 for medical O2)
 const float LIN_WARN_PCT    = 2.0;    // 2-point linearity: orange beyond +-2 % of ideal...
 const float LIN_BAD_PCT     = 5.0;    // ...red beyond +-5 %
@@ -53,6 +54,7 @@ const int   AVG_N           = 20;     // 2 s rolling window (stability check)
 const uint32_t EMA_TAU_MS   = 5000;   // displayed/calibrated mV: exponential average, ~5 s time constant
 const float EMA_STEP_MV     = 0.5;    // a sample this far off (or 5 %) is a real change: catch up fast
 const float EMA_FAST        = 0.3;
+const int   EMA_STEP_N      = 3;      // ...but only after this many in a row, all to the same side (ignores spikes)
 
 /* ---------- Display ---------- */
 Arduino_DataBus *bus = new Arduino_ESP32SPI(PIN_TFT_DC, PIN_TFT_CS, PIN_TFT_SCK, PIN_TFT_MOSI, GFX_NOT_DEFINED);
@@ -75,7 +77,8 @@ Preferences prefs;
 
 float calMv     = 0;      // mV reading at AIR_O2
 float calO2Mv   = 0;      // optional mV at O2_CAL_PCT (0 = not set; set only by a 2-point cal)
-float buf[AVG_N];
+float buf[AVG_N];         // raw mV
+float emaBuf[AVG_N];      // smoothed mV, same slots
 int   bufIdx = 0, bufCnt = 0;
 float mvNow = 0, o2Now = 0;
 float battV = 0;
@@ -236,32 +239,39 @@ void saveCal() {
 }
 
 // Exponential moving average of the sensor mV. Slow (EMA_TAU_MS) to hold the reading steady, but a big
-// jump -- changing gas -- switches to EMA_FAST so it doesn't take 15 s to follow.
+// jump -- changing gas -- switches to EMA_FAST so it doesn't take 15 s to follow. A jump only counts once
+// EMA_STEP_N samples in a row are off to the same side, so a noise spike can't kick the reading.
 float emaMv = NAN;
+int   emaRun = 0;         // consecutive far-off samples: > 0 above the average, < 0 below
 void emaAdd(float mv) {
   if (isnan(emaMv)) { emaMv = mv; return; }
-  float a = (float)SAMPLE_MS / EMA_TAU_MS;
-  if (fabsf(mv - emaMv) > max(EMA_STEP_MV, fabsf(emaMv) * 0.05f)) a = EMA_FAST;
-  emaMv += a * (mv - emaMv);
+  float d = mv - emaMv, a = (float)SAMPLE_MS / EMA_TAU_MS;
+  if (fabsf(d) <= max(EMA_STEP_MV, fabsf(emaMv) * 0.05f)) emaRun = 0;
+  else if (d > 0) emaRun = emaRun > 0 ? emaRun + 1 : 1;
+  else            emaRun = emaRun < 0 ? emaRun - 1 : -1;
+  if (abs(emaRun) >= EMA_STEP_N) { a = EMA_FAST; emaRun = emaRun > 0 ? EMA_STEP_N : -EMA_STEP_N; }
+  emaMv += a * d;
 }
 
 float avgMv() { return isnan(emaMv) ? 0 : emaMv; }
 
-float spreadMv() {
-  float lo = 1e9, hi = -1e9;
-  for (int i = 0; i < bufCnt; i++) { lo = min(lo, buf[i]); hi = max(hi, buf[i]); }
-  return hi - lo;
+// Settled = the smoothed reading has stopped moving AND agrees with the raw average. The second test is
+// needed because a slow filter can look still while it's lagging a real change. mvPerPct = mV per 1 % O2.
+bool settled(float mvPerPct) {
+  if (bufCnt < AVG_N) return false;
+  float lo = 1e9, hi = -1e9, sum = 0;
+  for (int i = 0; i < AVG_N; i++) { lo = min(lo, emaBuf[i]); hi = max(hi, emaBuf[i]); sum += buf[i]; }
+  return hi - lo < STABLE_BAND_PCT * mvPerPct && fabsf(sum / AVG_N - emaMv) < STABLE_LAG_PCT * mvPerPct;
 }
 
 bool isStable() {
-  if (bufCnt < AVG_N || calMv <= 0) return false;
-  return spreadMv() * AIR_O2 / calMv < STABLE_BAND_PCT;
+  return calMv > 0 && settled(calMv / AIR_O2);
 }
 
-// Stability without a calibration: the same band, relative to the reading itself.
+// Stability without a calibration: the same limits, relative to the reading itself.
 bool isStableRaw() {
   float mv = avgMv();
-  return bufCnt >= AVG_N && mv > 0.3 && spreadMv() < mv * STABLE_BAND_PCT / AIR_O2;
+  return mv > 0.3 && settled(mv / AIR_O2);
 }
 
 // 1-point cal in air. Clears any O2 point, so an old O2 point is never paired with a new air point.
@@ -1039,8 +1049,9 @@ void loop() {
     if (adsOk) {
       ads.setGain(GAIN_SIXTEEN);                       // ±256 mV, 7.8 µV/LSB
       float mv = ads.computeVolts(ads.readADC_Differential_0_1()) * 1000.0;
-      buf[bufIdx] = mv; bufIdx = (bufIdx + 1) % AVG_N; if (bufCnt < AVG_N) bufCnt++;
       emaAdd(mv);
+      buf[bufIdx] = mv; emaBuf[bufIdx] = emaMv;
+      bufIdx = (bufIdx + 1) % AVG_N; if (bufCnt < AVG_N) bufCnt++;
       mvNow = avgMv();
       o2Now = mvToO2(mvNow);
 

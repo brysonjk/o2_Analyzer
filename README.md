@@ -142,7 +142,7 @@ The display shows:
 - an arc gauge around the rim
 - MOD in feet at PO2 1.4 and 1.6
 - battery %
-- a STABLE / SETTLING status (STABLE means readings have stayed within 0.15 % for 2 s)
+- a STABLE / SETTLING status (STABLE means the smoothed reading has moved less than 0.15 % O2 over 2 s and agrees with the raw average to within 0.1 % O2)
 - warnings for a weak or missing sensor
 
 The controls are:

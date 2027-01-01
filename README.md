@@ -87,7 +87,7 @@ The puck and the tube are separate prints so that both threads print upright: th
 | Board SH-connector pin **RX (GPIO20)** | ADS1115 SDA | The C3 lets you route I2C to any pin. The breakout already has pull-ups. |
 | Board SH-connector pin **TX (GPIO21)** | ADS1115 SCL | |
 | Sensor **+** | ADS1115 A0 | |
-| Sensor **−** | ADS1115 A1 **and** GND | Grounding the − lead gives the cell a reference so it doesn't float |
+| Sensor **−** | ADS1115 A1 **only** | Leave it floating: don't also connect it to GND. The ADC reads the difference between A0 and A1, and tying the cell to this board's ground (boost converter, ESP32, TFT) makes it pick up noise, especially when the analyzer is handled. Twist the two sensor leads together. |
 | Battery + → 100k → A2 → 100k → GND | ADS1115 A2 | Optional battery gauge. Put 100 nF across the lower resistor. Set `BATT_DIVIDER 0` in the sketch if you skip it. |
 | Battery JST | Extension | Extension → board's JST-1.25 BAT port |
 

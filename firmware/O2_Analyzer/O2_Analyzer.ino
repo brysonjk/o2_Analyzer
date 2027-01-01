@@ -700,11 +700,16 @@ void loop() {
 
       if (BATT_DIVIDER > 0) {
         static int bdiv = 0;
-        if (++bdiv >= 20) {                            // every 2 s
+        if (++bdiv >= 100) {                           // every 10 s
           bdiv = 0;
           ads.setGain(GAIN_ONE);
           float vb = ads.computeVolts(ads.readADC_SingleEnded(2)) * BATT_DIVIDER;
           battV = battV < 1 ? vb : battV * 0.8 + vb * 0.2;
+          // Switching the ADC's input to the ~2 V battery divider leaves charge on its sampling
+          // capacitor, which it dumps into the weak O2 cell on the next conversion. Do one
+          // throwaway conversion on the sensor so that disturbance never reaches the average.
+          ads.setGain(GAIN_SIXTEEN);
+          ads.readADC_Differential_0_1();
         }
       }
     }
